@@ -113,6 +113,7 @@ exit:
 }
 
 
+#ifndef __linux__
 /* Find the original arg buffer starting from the env position.
  *
  * Return a malloc'd argv vector, pointing to the original arguments.
@@ -199,6 +200,10 @@ exit:
 }
 
 
+#endif /* !__linux__ */
+
+
+#ifdef __linux__
 /* read /proc/self/stat to extract arg_start (field 48) and
  * arg_end (field 49). These addresses are set by the kernel at execve()
  * time and never change for the lifetime of the process, so they survive
@@ -257,7 +262,7 @@ exit:
 }
 
 
-/* fallback to /proc/self/stat when find_argv_from_env() fails.
+/* Locate the original argv strings using /proc/self/stat bounds.
  *
  * Returns a malloc'd argv vector of `argc` pointers into the original
  * argv memory region, or NULL on error. arg0 (the encoded argv[0] from
@@ -276,7 +281,7 @@ find_argv_from_proc_stat(int argc, char *arg0)
     char **rv = NULL;
     int i;
 
-    spt_debug("falling back to /proc/self/stat for argv bounds");
+    spt_debug("reading /proc/self/stat for argv bounds");
 
     if (read_proc_arg_bounds(&arg_start, &arg_end) < 0) {
         goto exit;
@@ -323,6 +328,9 @@ exit:
     if (buf) { free(buf); }
     return rv;
 }
+
+
+#endif /* __linux__ */
 
 
 /* Come on, why is this missing?! this is just cruel!
@@ -499,19 +507,26 @@ get_argc_argv(int *argc_o, char ***argv_o)
         }
     }
 
-    /* If we don't know argv but we know the content of argv[0], we can walk
-     * backwards from environ and see if we get it. */
     if (arg0 && !argv) {
-        argv = find_argv_from_env(argc, arg0);
-        if (!argv) {
-            spt_debug("couldn't find argv from environ; trying /proc/self/stat");
-            /* Ray patch: fall back to /proc/self/stat's arg_start/arg_end,
-             * which the kernel sets at execve() and which survive libc
-             * setenv() reallocations that move `environ`. */
-            argv = find_argv_from_proc_stat(argc, arg0);
+#ifdef __linux__
+        /* Ray patch: on Linux, read the kernel-recorded arg_start/arg_end from
+         * /proc/self/stat directly instead of walking backward from
+         * environ[0] - 1. The dynamic linker (e.g. glibc GLIBC_TUNABLES) or
+         * libc setenv()/putenv() can relocate environ[0] off the initial stack
+         * onto a page boundary, causing *(environ[0] - 1) to SIGSEGV before
+         * any fallback can run. */
+        if (!environ) {
+            spt_debug("environ is NULL");
+            goto exit;
         }
+        argv = find_argv_from_proc_stat(argc, arg0);
+#else
+        /* If we don't know argv but we know the content of argv[0], we can walk
+         * backwards from environ and see if we get it. */
+        argv = find_argv_from_env(argc, arg0);
+#endif
         if (!argv) {
-            spt_debug("couldn't find argv from environ or /proc/self/stat");
+            spt_debug("couldn't locate argv");
             goto exit;
         }
     }
